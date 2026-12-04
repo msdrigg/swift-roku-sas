@@ -116,7 +116,9 @@ The tests replay two trimmed captures of real sessions (`sas-programme-2024.bin`
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+Copyright (C) 2026 Scott Driggers.
+
+swift-roku-sas is licensed under the GNU General Public License, version 3 (`GPL-3.0-only`). See [LICENSE](LICENSE). If you distribute an app that includes this package, the GPL's terms, including making the corresponding source available, apply to that app as a whole.
 
 ## Disclaimer
 
