@@ -1,29 +1,51 @@
 # swift-roku-sas
 
-A Swift receiver for Roku's "mobile SAS" private listening stream: the low-latency UDP audio path that the official Roku mobile app uses to play TV audio through phone headphones. It was reimplemented from the app's `LibSAS` (`SimpleAudioV2`) receiver.
+A Swift receiver for Roku's "mobile SAS" private listening stream — the low-latency UDP audio path that the official Roku mobile app uses to play TV audio through headphones. Reimplemented from the app's `LibSAS` (`SimpleAudioV2`) receiver.
 
-It handles everything after the TV starts sending:
-- UDP socket handling, including the TV changing source port mid-session
-- parsing the datagrams
-- recovering lost packets with the sliding-window GF(16) FEC
-- sending ACKs, status, timing and FEC retry requests back to the TV
-- the jitter buffer and TV-driven playout timing
+Extracted from and used by [Roam](https://github.com/msdrigg/roam), a third-party Roku remote app for iOS, macOS, watchOS, and visionOS. If you want a complete reference integration — particularly for the ECP-2 control side — see `Roam/AudioPlayer/MobileSAS/MobileSASPrivateListening.swift` in the [Roam repository](https://github.com/msdrigg/roam).
+
+## Scope
+
+### What it does
+
+`RokuSAS` handles everything once the TV begins sending audio:
+
+- UDP socket management, including the TV changing source port mid-session
+- Parsing incoming SAS datagrams
+- Recovering lost packets with the sliding-window GF(16) FEC decoder
+- Sending ACKs, status, timing, keepalives, and FEC retry requests back to the TV
+- Jitter buffering and TV-driven playout timing
 - Opus decoding and packet loss concealment
-- output through `AVAudioEngine`
+- Audio output through `AVAudioEngine`
 
-It does not include the ECP side. Your app asks the TV to start streaming over its own ECP-2 connection, as described below.
+### What it does not do
 
-Platforms: iOS 16, macOS 13, tvOS 16, watchOS 9 and visionOS 1, or later.
+This package does not implement the ECP-2 control connection. Your app is responsible for asking the TV to start, adjust, and stop streaming over its own ECP-2 websocket, as outlined in [The ECP Side](#the-ecp-side).
 
-## Install
+## Requirements
 
-```swift
-.package(url: "https://github.com/msdrigg/swift-roku-sas.git", from: "1.0.0")
-// target dependency:
-.product(name: "RokuSAS", package: "swift-roku-sas")
-```
+- iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, or visionOS 1+
+- Swift 6.0 (Swift Package Manager)
 
 The package depends on [alta/swift-opus](https://github.com/alta/swift-opus) for libopus.
+
+## Installation
+
+Add `swift-roku-sas` to your `Package.swift`:
+
+```swift
+dependencies: [
+    .package(url: "https://github.com/msdrigg/swift-roku-sas.git", from: "1.0.0"),
+],
+targets: [
+    .target(
+        name: "YourTarget",
+        dependencies: [
+            .product(name: "RokuSAS", package: "swift-roku-sas"),
+        ]
+    ),
+]
+```
 
 ## Usage
 
@@ -34,7 +56,7 @@ guard let decoder = SASOpusDecoder() else { throw MobileSASError.decoderUnavaila
 let session = MobileSASSession(output: SASEngineOutput(), decoder: decoder) { print($0) }
 session.onWatchdog = { /* nothing arrived for 20 s: tear down */ }
 
-// Opens the UDP listener on this device's LAN address and returns its port.
+// Opens the UDP listener on this device's LAN address and returns its bound port.
 let port = try await session.start(localAddress: "192.168.1.20")
 
 // Then send ECP-2 `set-audio-output` (see below) with that address and port.
@@ -47,32 +69,54 @@ let stats = session.snapshot()   // datagrams, FEC recoveries, frames decoded an
 session.stop()
 ```
 
-To send the audio somewhere other than `AVAudioEngine`, conform to `SASAudioOutputDevice`. It needs an `SASOutputRing`, a latency, and `start`/`stop`. The lower layers are public too, for tools and tests:
-- `SASReceiver`: link logic, with no sockets and no clock
-- `SASPlayout`: the jitter buffer and playout
-- `SASFecDecoder`
-- `SASDataPacket` and `SASStatusPacket`
+### Custom audio output
 
-## The ECP side
+To route decoded audio somewhere other than `AVAudioEngine`, conform to `SASAudioOutputDevice`. Conforming types provide an `SASOutputRing`, an output `latency`, and `start()` / `stop()` methods.
 
-Check that the TV supports mobile SAS. `query-device-capabilities` should list `mobile-sas` in its audio destinations. Then send these requests over an authenticated ECP-2 websocket (`ws://<tv>:8060/ecp-session`):
+### Lower-level components
+
+The lower layers are public for tools, diagnostics, and tests:
+
+- `SASReceiver` — link-layer logic with no sockets and no clock
+- `SASPlayout` — jitter buffer and TV-driven playout
+- `SASFecDecoder` — sliding-window GF(16) FEC decoder
+- `SASDataPacket` and `SASStatusPacket` — wire-format parsing and serialization
+
+## The ECP Side
+
+Before starting a stream, verify that the TV supports mobile SAS: `query-device-capabilities` should list `mobile-sas` in its audio destinations.
+
+Once the UDP listener is bound, send the following requests over an authenticated ECP-2 websocket (`ws://<tv>:8060/ecp-session`):
 
 | Request | Parameters |
-|---|---|
+| --- | --- |
 | `set-audio-output` | `audioOutput=mobile-sas`, `sasIpAddress`, `sasPort`, `sasMinVersion=SAS.minVersion`, `sasMaxVersion=SAS.maxVersion`, `guid` (a stable per-device UUID), `appBuild`, `osVersion` (for example `iOS_18.2.0`) |
 | `set-mobile-pl-headset-delay` | `id=<guid>`, `delay=<ms>` |
 | `mobile-sas-disconnect` | `guid=<guid>`, `devname=<guid>` |
 
-Always send `mobile-sas-disconnect` when you stop, including on cancellation and errors. The TV keeps its own speakers muted until it gets one.
+> **Important:** Always send `mobile-sas-disconnect` when stopping a session, including on cancellation and errors. The TV keeps its own speakers muted until it receives one.
+
+For a reference implementation of the ECP-2 side, see `Roam/AudioPlayer/MobileSAS/MobileSASPrivateListening.swift` in [Roam](https://github.com/msdrigg/roam).
 
 ## Tests
 
-`swift test` replays two trimmed captures of real sessions (`sas-programme-2024.bin` and `sas-session-2026.bin`). The tests check that:
-- every datagram parses, and status datagrams round-trip byte for byte
-- the ACK windows match the official receiver's
-- every captured FEC packet re-encodes, and single and burst losses are recovered
-- the playout timing behaves as the TV expects
-- the programme audio decodes end to end
+Run the test suite with:
+
+```sh
+swift test
+```
+
+The tests replay two trimmed captures of real sessions (`sas-programme-2024.bin` and `sas-session-2026.bin`) and verify that:
+
+- Every datagram parses, and status datagrams round-trip byte for byte
+- The ACK windows match the official receiver's
+- Every captured FEC packet re-encodes, and single and burst losses are recovered
+- The playout timing behaves as the TV expects
+- The programme audio decodes end to end
+
+## License
+
+MIT. See [LICENSE](LICENSE).
 
 ## Disclaimer
 
