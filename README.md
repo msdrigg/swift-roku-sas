@@ -26,8 +26,7 @@ This package does not implement the ECP-2 control connection. Your app is respon
 
 - iOS 16+, macOS 13+, tvOS 16+, watchOS 9+, or visionOS 1+
 - Swift 6.0 (Swift Package Manager)
-
-The package depends on [alta/swift-opus](https://github.com/alta/swift-opus) for libopus.
+- No external dependencies (Opus decoding uses Apple's AudioToolbox via `AVFoundation`)
 
 ## Installation
 

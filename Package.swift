@@ -7,13 +7,9 @@ let package = Package(
     products: [
         .library(name: "RokuSAS", targets: ["RokuSAS"]),
     ],
-    dependencies: [
-        .package(url: "https://github.com/alta/swift-opus", from: "0.0.2"),
-    ],
     targets: [
         .target(
-            name: "RokuSAS",
-            dependencies: [.product(name: "Copus", package: "swift-opus")]
+            name: "RokuSAS"
         ),
         .testTarget(
             name: "RokuSASTests",

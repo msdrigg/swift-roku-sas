@@ -413,6 +413,22 @@ struct MobileSASPlayoutTests {
         #expect(sink.left[1000] == 2)
     }
 
+    @Test func algorithmicDelayClampsToPreserveHeadroom() {
+        let playout = SASPlayout(decoder: FakeDecoder())
+        // 10 frames (100 ms) of lead: ts 0..4320 -> newest end is 4800.
+        // Requesting 80 ms early with 60 ms minimum headroom clamps to 40 ms (1920 samples).
+        playout.minimumHeadroom = 6 * 480
+        playout.algorithmicDelay = 8 * 480
+        let sink = RecordingSink()
+        for n in 0 ..< 10 {
+            playout.receive(audioNo: UInt32(n + 1), header: header(Int64(n) * 480), sync: sync, payload: [UInt8(n + 1)])
+        }
+        playout.fill(renderPosition: 1000, into: sink)
+        #expect(playout.appliedDelay == 4 * 480)
+        // Packet at ts = 1920 (n = 4, payload = 5) plays at renderPosition 1000.
+        #expect(sink.left[1000] == 5)
+    }
+
     @Test func negativeRateConsumesInputFaster() {
         let playout = SASPlayout(decoder: FakeDecoder())
         let fast = SASSyncEntry(offset: -1000, rate: -10000, receiverId: 0xFF)
@@ -529,5 +545,43 @@ struct MobileSASReceiverTests {
         // Three more for the fade-out after the capture ends.
         #expect(playout.framesConcealed <= max(0, unrecovered) + playout.latePackets + 3, "unrecovered \(unrecovered)")
         #expect(sink.nonSilentFrames > 50)
+    }
+
+    @Test func opusDecoderHandlesFirstFramePLCResetAndInvalidInput() throws {
+        let capture = try SASCapture("sas-programme-2024")
+        var payloads: [[UInt8]] = []
+        for bytes in capture.tvDatagrams {
+            let packet = try SASDataPacket(bytes)
+            if let header = packet.audioHeader, header.hasAudio, let payload = packet.payload, !payload.isEmpty {
+                payloads.append(payload)
+                if payloads.count >= 40 { break }
+            }
+        }
+        #expect(payloads.count >= 40)
+
+        let decoder = try #require(SASOpusDecoder())
+        var sawNonSilent = false
+        for payload in payloads {
+            let pcm = try #require(decoder.decode(payload))
+            #expect(pcm.count == SAS.frameSamples * SAS.channels)
+            if (pcm.map(abs).max() ?? 0) > 1e-3 {
+                sawNonSilent = true
+            }
+        }
+        #expect(sawNonSilent)
+
+        let plc = decoder.conceal()
+        #expect(plc.count == SAS.frameSamples * SAS.channels)
+        #expect((plc.map(abs).max() ?? 0) > 1e-4)
+
+        #expect(decoder.decode([]) == nil)
+        #expect(decoder.decode([0xFF, 0xFF]) == nil)
+        let recovered = try #require(decoder.decode(payloads[0]))
+        #expect(recovered.count == SAS.frameSamples * SAS.channels)
+
+        decoder.reset()
+        let postResetPLC = decoder.conceal()
+        #expect(postResetPLC.count == SAS.frameSamples * SAS.channels)
+        #expect((postResetPLC.map(abs).max() ?? 0) == 0)
     }
 }

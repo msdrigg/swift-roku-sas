@@ -59,8 +59,22 @@ public final class SASPlayout {
 
     public private(set) var syncOffset: Int64?
     public private(set) var rate: Int16 = 0
-    /// Samples to play early, for output and headset latency.
-    public var algorithmicDelay: Int64 = 0
+    /// Target samples to play early, for output and headset latency.
+    public var algorithmicDelay: Int64 = 0 {
+        didSet {
+            if minimumHeadroom <= 0 {
+                appliedDelay = algorithmicDelay
+            } else if isRunning {
+                clampAppliedDelay(using: writeCursor)
+            }
+        }
+    }
+    /// Minimum ring headroom (in samples) to preserve when clamping
+    /// `algorithmicDelay` against the TV's actual packet arrival lead.
+    /// Zero disables clamping.
+    public var minimumHeadroom: Int64 = 0
+    /// Effective early-play samples in use after headroom clamping.
+    public private(set) var appliedDelay: Int64 = 0
 
     public private(set) var isRunning = false
     public private(set) var writeCursor: Int64 = 0
@@ -70,6 +84,7 @@ public final class SASPlayout {
     private var concealCount = 0
     private var decoderActive = false
     private var cachedFrame: (timestamp: Int64, pcm: [Float])?
+    private var consecutiveStarve = 0
 
     public init(decoder: SASFrameDecoder) {
         self.decoder = decoder
@@ -83,7 +98,7 @@ public final class SASPlayout {
     /// The next sender timestamp that will be written.
     public var playTimestamp: Int64? {
         guard let syncOffset, isRunning else { return nil }
-        return writeCursor + syncOffset + algorithmicDelay + Int64(driftSamples.rounded(.down))
+        return writeCursor + syncOffset + appliedDelay + Int64(driftSamples.rounded(.down))
     }
 
     /// Returns false if the packet was dropped or arrived after its playout time.
@@ -138,6 +153,8 @@ public final class SASPlayout {
             writeCursor = renderPosition
             target = Self.fillTarget
             cachedFrame = nil
+            consecutiveStarve = 0
+            clampAppliedDelay(using: renderPosition)
         } else {
             let buffered = writeCursor - renderPosition
             if buffered <= Int64(SAS.frameSamples) {
@@ -169,8 +186,18 @@ public final class SASPlayout {
             let pcm = pcmFor(entry)
             count = frame - Int64(start)
             sink.write(pcm[(start * SAS.channels)...], at: writeCursor)
+            consecutiveStarve = 0
         } else {
             let next = ring.first { $0.timestamp > play }?.timestamp
+            if next == nil, minimumHeadroom > 0, lastTimestamp >= 0, play >= lastTimestamp + frame {
+                consecutiveStarve += 1
+                if consecutiveStarve >= 2 {
+                    clampAppliedDelay(using: writeCursor)
+                    consecutiveStarve = 0
+                }
+            } else {
+                consecutiveStarve = 0
+            }
             count = next.map { min(frame, $0 - play) } ?? frame
             let pcm = concealment()
             sink.write(pcm[0 ..< Int(count) * SAS.channels], at: writeCursor)
@@ -257,6 +284,21 @@ public final class SASPlayout {
         }
     }
 
+    private func clampAppliedDelay(using cursor: Int64) {
+        guard minimumHeadroom > 0 else {
+            appliedDelay = algorithmicDelay
+            return
+        }
+        guard let syncOffset, lastTimestamp >= 0 else {
+            appliedDelay = algorithmicDelay
+            return
+        }
+        let basePlay = cursor + syncOffset + Int64(driftSamples.rounded(.down))
+        let rawLead = (lastTimestamp + Int64(SAS.frameSamples)) - basePlay
+        let maxSafe = max(0, rawLead - minimumHeadroom)
+        appliedDelay = min(algorithmicDelay, maxSafe)
+    }
+
     private func resetStream(streamId: UInt32, mode: Int) {
         if currentStreamId != nil {
             stats.streamResets += 1
@@ -274,6 +316,7 @@ public final class SASPlayout {
         driftSamples = 0
         cachedFrame = nil
         concealCount = 0
+        consecutiveStarve = 0
         decoderActive = false
         decoder.reset()
     }

@@ -39,6 +39,7 @@ public final class MobileSASSession: @unchecked Sendable {
         public var sourcePorts: Int
         public var sendErrors: Int
         public var secondsSinceLastDatagram: Double?
+        public var appliedDelayMs: Int
     }
 
     public static let watchdogSeconds: Double = 20
@@ -136,9 +137,13 @@ public final class MobileSASSession: @unchecked Sendable {
     }
 
     /// Plays audio this much earlier to cover output and headset latency.
-    public func setAlgorithmicDelay(milliseconds: Int) {
+    /// When `minimumHeadroomMs > 0`, clamps the applied delay against the
+    /// stream's arrival lead so at least that much jitter/FEC headroom stays
+    /// in the playout ring.
+    public func setAlgorithmicDelay(milliseconds: Int, minimumHeadroomMs: Int = 0) {
         queue.async {
-            self.receiver.playout.algorithmicDelay = Int64(milliseconds) * Int64(SAS.sampleRate) / 1000
+            self.receiver.playout.minimumHeadroom = Int64(max(0, minimumHeadroomMs)) * Int64(SAS.sampleRate) / 1000
+            self.receiver.playout.algorithmicDelay = Int64(max(0, milliseconds)) * Int64(SAS.sampleRate) / 1000
         }
     }
 
@@ -159,7 +164,8 @@ public final class MobileSASSession: @unchecked Sendable {
                 ringEntries: receiver.playout.ring.count,
                 sourcePorts: sourcePorts.count,
                 sendErrors: sendErrors,
-                secondsSinceLastDatagram: lastDatagramTicks.map { Self.seconds(now - $0) }
+                secondsSinceLastDatagram: lastDatagramTicks.map { Self.seconds(now - $0) },
+                appliedDelayMs: Int(receiver.playout.appliedDelay * 1000 / Int64(SAS.sampleRate))
             )
         }
     }

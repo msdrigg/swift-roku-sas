@@ -1,43 +1,126 @@
 @preconcurrency import AVFoundation
-import Copus
 import Foundation
 import os
 
-/// libopus at 48 kHz stereo, float output, no in-band FEC (LibSAS uses none).
+/// Opus decoder at 48 kHz stereo, float output, backed by AudioToolbox's
+/// `kAudioFormatOpus` codec.
 public final class SASOpusDecoder: SASFrameDecoder {
-    private let decoder: OpaquePointer
+    private static let pcmFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: Double(SAS.sampleRate),
+        channels: AVAudioChannelCount(SAS.channels),
+        interleaved: true
+    )!
+
+    private static let opusFormat: AVAudioFormat = {
+        var description = AudioStreamBasicDescription(
+            mSampleRate: Double(SAS.sampleRate),
+            mFormatID: kAudioFormatOpus,
+            mFormatFlags: 0,
+            mBytesPerPacket: 0,
+            mFramesPerPacket: UInt32(SAS.frameSamples),
+            mBytesPerFrame: 0,
+            mChannelsPerFrame: UInt32(SAS.channels),
+            mBitsPerChannel: 0,
+            mReserved: 0
+        )
+        return AVAudioFormat(streamDescription: &description)!
+    }()
+
+    private let converter: AVAudioConverter
+    private let pcmBuffer: AVAudioPCMBuffer
+    private var compressedBuffer: AVAudioCompressedBuffer
     private var pcm = [Float](repeating: 0, count: SAS.frameSamples * SAS.channels)
 
     public init?() {
-        var error: Int32 = 0
-        guard let decoder = opus_decoder_create(Int32(SAS.sampleRate), Int32(SAS.channels), &error), error == 0 else {
+        guard let converter = AVAudioConverter(from: Self.opusFormat, to: Self.pcmFormat),
+              let pcmBuffer = AVAudioPCMBuffer(
+                  pcmFormat: Self.pcmFormat,
+                  frameCapacity: AVAudioFrameCount(SAS.frameSamples)
+              )
+        else {
             return nil
         }
-        self.decoder = decoder
-    }
-
-    deinit {
-        opus_decoder_destroy(decoder)
+        self.converter = converter
+        self.pcmBuffer = pcmBuffer
+        compressedBuffer = AVAudioCompressedBuffer(
+            format: Self.opusFormat,
+            packetCapacity: 1,
+            maximumPacketSize: 1500
+        )
+        // Core Audio withholds Opus's 120-sample (2.5 ms) MDCT overlap on the
+        // first decode call. Priming once with an empty PLC packet drains that
+        // lead-in so the first real packet returns all 480 frames.
+        _ = decodePacket(nil)
     }
 
     public func decode(_ payload: [UInt8]) -> [Float]? {
-        let n = payload.withUnsafeBufferPointer { input in
-            pcm.withUnsafeMutableBufferPointer { output in
-                opus_decode_float(decoder, input.baseAddress, Int32(input.count), output.baseAddress!, Int32(SAS.frameSamples), 0)
-            }
-        }
-        return n == SAS.frameSamples ? pcm : nil
+        guard !payload.isEmpty else { return nil }
+        return decodePacket(payload) ? pcm : nil
     }
 
     public func conceal() -> [Float] {
-        let n = pcm.withUnsafeMutableBufferPointer { output in
-            opus_decode_float(decoder, nil, 0, output.baseAddress!, Int32(SAS.frameSamples), 0)
-        }
-        return n == SAS.frameSamples ? pcm : [Float](repeating: 0, count: pcm.count)
+        decodePacket(nil) ? pcm : [Float](repeating: 0, count: pcm.count)
     }
 
     public func reset() {
-        opus_decoder_init(decoder, Int32(SAS.sampleRate), Int32(SAS.channels))
+        converter.reset()
+    }
+
+    private func decodePacket(_ payload: [UInt8]?) -> Bool {
+        if let payload, payload.count > compressedBuffer.maximumPacketSize {
+            compressedBuffer = AVAudioCompressedBuffer(
+                format: Self.opusFormat,
+                packetCapacity: 1,
+                maximumPacketSize: payload.count
+            )
+        }
+        compressedBuffer.packetCount = 1
+        if let payload {
+            payload.withUnsafeBytes { bytes in
+                if let base = bytes.baseAddress {
+                    compressedBuffer.data.copyMemory(from: base, byteCount: payload.count)
+                }
+            }
+            compressedBuffer.byteLength = UInt32(payload.count)
+            compressedBuffer.packetDescriptions?[0] = AudioStreamPacketDescription(
+                mStartOffset: 0,
+                mVariableFramesInPacket: 0,
+                mDataByteSize: UInt32(payload.count)
+            )
+        } else {
+            compressedBuffer.byteLength = 0
+            compressedBuffer.packetDescriptions?[0] = AudioStreamPacketDescription(
+                mStartOffset: 0,
+                mVariableFramesInPacket: 0,
+                mDataByteSize: 0
+            )
+        }
+
+        pcmBuffer.frameLength = 0
+        nonisolated(unsafe) var provided = false
+        let input = compressedBuffer
+        var error: NSError?
+        _ = converter.convert(to: pcmBuffer, error: &error) { _, status in
+            if !provided {
+                provided = true
+                status.pointee = .haveData
+                return input
+            }
+            status.pointee = .noDataNow
+            return nil
+        }
+        guard error == nil,
+              Int(pcmBuffer.frameLength) == SAS.frameSamples,
+              let channelData = pcmBuffer.floatChannelData
+        else {
+            return false
+        }
+        let samples = channelData[0]
+        pcm.withUnsafeMutableBufferPointer { dst in
+            dst.baseAddress!.update(from: samples, count: dst.count)
+        }
+        return true
     }
 }
 
