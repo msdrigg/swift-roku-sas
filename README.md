@@ -4,6 +4,8 @@ A Swift receiver for Roku's "mobile SAS" private listening stream — the low-la
 
 Extracted from and used by [Roam](https://github.com/msdrigg/roam), a third-party Roku remote app for iOS, macOS, watchOS, and visionOS. If you want a complete reference integration — particularly for the ECP-2 control side — see `Roam/AudioPlayer/MobileSAS/MobileSASPrivateListening.swift` in the [Roam repository](https://github.com/msdrigg/roam).
 
+<img src="docs/roam-headphones.png" alt="Roam remote with Headphones Mode enabled" width="600">
+
 ## Scope
 
 ### What it does
