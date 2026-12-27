@@ -429,6 +429,73 @@ struct MobileSASPlayoutTests {
         #expect(sink.left[1000] == 5)
     }
 
+    @Test func ringCountsGapsAfterTheFirstWrite() {
+        let ring = SASOutputRing()
+        var left = [Float](repeating: 0, count: 480)
+        var right = left
+        func render() { ring.render(left: &left, right: &right, frames: 480, ticks: 1) }
+        func write(_ frames: Int, at position: Int64) {
+            ring.write([Float](repeating: 1, count: frames * SAS.channels)[...], at: position)
+        }
+        render()
+        #expect(ring.stats == .init(renderedFrames: 480, unfilledFrames: 0, gaps: 0, callbackFrames: 480))
+        write(600, at: 480)
+        render()
+        render() // 120 written, 360 dry
+        render() // the same gap
+        #expect(ring.stats.unfilledFrames == 840)
+        #expect(ring.stats.gaps == 1)
+        write(480, at: 1920)
+        render()
+        render()
+        #expect(ring.stats == .init(renderedFrames: 2880, unfilledFrames: 1320, gaps: 2, callbackFrames: 480))
+    }
+
+    /// iOS grows the hardware buffer to 4096 frames once the screen locks.
+    @Test(arguments: [(480, 480), (1024, 1024), (4096, 4096), (1024, 4096), (4096, 1024)])
+    func outputStaysFilledForEveryCallbackSize(before: Int, after: Int) {
+        let playout = SASPlayout(decoder: FakeDecoder())
+        playout.minimumHeadroom = 2880
+        playout.algorithmicDelay = 8688
+        let ring = SASOutputRing()
+        var timebase = mach_timebase_info()
+        mach_timebase_info(&timebase)
+        let ticksPerSample = 1e9 / Double(SAS.sampleRate) * Double(timebase.denom) / Double(timebase.numer)
+        func ticks(_ sample: Int) -> UInt64 { 1_000_000 + UInt64(Double(sample) * ticksPerSample) }
+
+        let change = 2 * SAS.sampleRate
+        var left = [Float](repeating: 0, count: 4096)
+        var right = left
+        var unfilled = 0
+        var packet = 0
+        var nextCallback = 0
+        // One tick is the session's 5 ms timer.
+        for now in stride(from: 0, to: 4 * SAS.sampleRate, by: 240) {
+            while packet * SAS.frameSamples < now + 14400 {
+                playout.receive(
+                    audioNo: UInt32(packet + 1), header: header(Int64(packet * SAS.frameSamples)),
+                    sync: SASSyncEntry(offset: 0, rate: 0, receiverId: 0xFF), payload: [1]
+                )
+                packet += 1
+            }
+            if now >= nextCallback {
+                let frames = now < change ? before : after
+                nextCallback += frames
+                ring.render(left: &left, right: &right, frames: frames, ticks: ticks(now))
+                let settling = now < SAS.sampleRate / 2 || (change ..< change + SAS.sampleRate / 2).contains(now)
+                if !settling {
+                    unfilled += left[..<frames].count { $0 != 1 }
+                }
+            }
+            if let position = ring.renderPosition(atTicks: ticks(now)) {
+                playout.fill(renderPosition: position, into: ring)
+            }
+        }
+        #expect(unfilled == 0)
+        #expect(ring.stats.callbackFrames == after)
+        #expect(playout.stats.playoutRestarts == 0)
+    }
+
     @Test func negativeRateConsumesInputFaster() {
         let playout = SASPlayout(decoder: FakeDecoder())
         let fast = SASSyncEntry(offset: -1000, rate: -10000, receiverId: 0xFF)

@@ -130,9 +130,25 @@ public final class SASOpusDecoder: SASFrameDecoder {
 public final class SASOutputRing: SASOutputSink, @unchecked Sendable {
     public static let capacity = 20480
 
+    /// What the output device was handed, in frames.
+    public struct Stats: Equatable, Sendable {
+        public var renderedFrames: Int64 = 0
+        /// Frames played as silence because nothing had been written for them yet,
+        /// counted from the first write on.
+        public var unfilledFrames: Int64 = 0
+        /// Separate runs of unfilled frames.
+        public var gaps = 0
+        /// Frames in the last callback.
+        public var callbackFrames = 0
+    }
+
     public init() {}
 
+    public var stats: Stats { state.withLock { $0.stats } }
+
     private struct State {
+        var stats = Stats()
+        var inGap = false
         var samples = [Float](repeating: 0, count: SASOutputRing.capacity * SAS.channels)
         var writtenEnd: Int64 = 0
         var renderPosition: Int64 = 0
@@ -164,6 +180,7 @@ public final class SASOutputRing: SASOutputSink, @unchecked Sendable {
     public func render(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>, frames: Int, ticks: UInt64) {
         state.withLockUnchecked { s in
             let start = s.renderPosition
+            var unfilled: Int64 = 0
             for i in 0 ..< frames {
                 let p = start + Int64(i)
                 if p < s.writtenEnd, p >= s.writtenEnd - Int64(Self.capacity) {
@@ -173,20 +190,32 @@ public final class SASOutputRing: SASOutputSink, @unchecked Sendable {
                 } else {
                     left[i] = 0
                     right[i] = 0
+                    unfilled += s.writtenEnd > 0 ? 1 : 0
                 }
             }
             s.renderPosition = start + Int64(frames)
             s.lastRenderTicks = ticks
+            s.stats.callbackFrames = frames
+            s.stats.renderedFrames += Int64(frames)
+            s.stats.unfilledFrames += unfilled
+            if unfilled > 0, !s.inGap {
+                s.stats.gaps += 1
+            }
+            // The ring runs dry at the end of a callback, so only that end says whether the gap goes on.
+            s.inGap = s.writtenEnd > 0 && s.renderPosition > s.writtenEnd
         }
     }
 
-    /// Render position extrapolated to `ticks`, at most 1920 samples past the
-    /// last callback. Nil until the output has rendered once.
+    /// Render position extrapolated to `ticks`, at most 1920 samples or one
+    /// callback plus a frame past the last callback. A lower cap starves the
+    /// 4096-frame callbacks iOS uses while the screen is locked. Nil until the
+    /// output has rendered once.
     public func renderPosition(atTicks ticks: UInt64) -> Int64? {
-        let (position, last) = state.withLock { ($0.renderPosition, $0.lastRenderTicks) }
+        let (position, last, frames) = state.withLock { ($0.renderPosition, $0.lastRenderTicks, Int64($0.stats.callbackFrames)) }
         guard let last else { return nil }
         let elapsed = ticks > last ? Double(ticks - last) / ticksPerSecond : 0
-        return position + min(1920, Int64(elapsed * Double(SAS.sampleRate)))
+        let limit = max(1920, frames + Int64(SAS.frameSamples))
+        return position + min(limit, Int64(elapsed * Double(SAS.sampleRate)))
     }
 
     public func reset() {
