@@ -56,10 +56,6 @@ public final class SASPlayout {
         public var ms: Int
         /// Distance from the position the TV asked for, positive when playing ahead of it.
         public var differenceMs: Double
-        /// The same distance as the controller wants it.
-        public var targetMs: Double
-        /// Playback speed relative to normal, so 5 is 5 % faster.
-        public var speedPercent: Double
     }
 
     /// A whole correction, from the first move until playout settles.
@@ -68,10 +64,9 @@ public final class SASPlayout {
         public var durationMs = 0
         public var moves = 0
         public var maxDifferenceMs = 0.0
-        public var maxSpeedPercent = 0.0
-        /// Largest change of speed, in percentage points per second.
-        public var maxSpeedChangePercent = 0.0
         public var splices = 0
+        /// Most that one splice moved.
+        public var longestSpliceMs = 0.0
         public var worstMatch: Float = 1
         /// A large move or a new stream cut it short.
         public var isCutShort = false
@@ -86,24 +81,30 @@ public final class SASPlayout {
     public static let readAhead: Int64 = 14400
     /// Crossfade between the old and new timelines when the playout position moves.
     static let spliceLength: Int64 = 960
-    /// Moves are made up by playing slightly faster or slower while no more than
-    /// this is outstanding. Larger ones, which come with a change of headphones,
-    /// happen at once.
+    /// Moves are made up a little at a time, by leaving out or repeating short
+    /// stretches, while no more than this is outstanding. Larger ones, which come
+    /// with a change of headphones, happen at once.
     static let slewLimit: Int64 = 12000
-    /// Playout strays this far from the controller before a splice brings it back, and
-    /// may end this far from the TV's position. 5 ms cannot be seen or heard.
+    /// Playout may end this far from the TV's position. 5 ms cannot be seen or heard.
     static let slewTolerance: Int64 = 240
     static let slewShortestStep: Int64 = 120
     /// A splice first waits for a near perfect place, and settles for less as time goes on.
     static let slewBestMatch: Float = 0.97
     static let slewLongestWait: Int64 = 19200
     /// In loud audio even a fair match can be heard, so there the bar drops this much a second.
-    static let slewLoudRelaxation: Float = 0.1
+    static let slewLoudRelaxation: Float = 0.05
     static let slewLoudLevel: Float = 0.03
-    /// Most that one splice moves, and the least audio between two of them. Splices
-    /// packed together are heard as roughness.
+    /// Most that one splice moves. A clean one covers whole cycles of a voice, and
+    /// those of a deep voice last 12 ms.
     static let slewLongestStep: Int64 = 1200
-    static let slewSpacing: Int64 = 1920
+    /// Between places that match about as well, the longer step wins by up to this
+    /// much, so that a move takes fewer splices.
+    static let slewLengthBonus: Float = 0.1
+    /// Audio between two splices, as a multiple of what the first one moved, which
+    /// keeps the average speed within 10 % of normal. Never less than `slewShortestGap`,
+    /// because splices packed together are heard as roughness.
+    static let slewGapRatio: Int64 = 10
+    static let slewShortestGap: Int64 = 4800
     /// Audio past the crossfade that has to match too, so that no sharp sound is heard twice.
     static let slewLookahead: Int64 = 480
     /// Earlier packets decoded, and discarded, to settle the decoder after a jump.
@@ -157,9 +158,8 @@ public final class SASPlayout {
     private var timeline: Int64?
     /// How far playout still is from the position the TV asked for.
     private var slew: Int64 = 0
-    private var slewController = SlewController()
     private var slewWaitingSince: Int64?
-    private var lastSlewSplice: Int64?
+    private var nextSlewSplice: Int64 = 0
     private var catchUp: CatchUp?
     private var catchUpPoints: [CatchUpPoint] = []
     private var finishedCatchUps: [CatchUp] = []
@@ -234,12 +234,11 @@ public final class SASPlayout {
             let distance = before - offset - appliedDelay
             if abs(slew + distance) <= Self.slewLimit {
                 slew += distance
-                slewController.add(Double(distance))
                 if catchUp == nil {
                     catchUp = CatchUp(startMs: Self.milliseconds(writeCursor))
                 }
                 catchUp?.moves += 1
-                recordCatchUp(speedChange: 0, always: true)
+                recordCatchUp()
                 return
             }
         }
@@ -261,25 +260,17 @@ public final class SASPlayout {
         Int(samples * 1000 / Int64(SAS.sampleRate))
     }
 
-    private func recordCatchUp(speedChange: Double, always: Bool = false) {
+    private func recordCatchUp() {
         guard var current = catchUp else { return }
         let ms = Self.milliseconds(writeCursor)
         let difference = Double(slew) * 1000 / Double(SAS.sampleRate)
-        let percent = 100 / Double(SAS.sampleRate)
         current.durationMs = ms - current.startMs
         current.maxDifferenceMs = max(current.maxDifferenceMs, abs(difference))
-        current.maxSpeedPercent = max(current.maxSpeedPercent, abs(slewController.speed) * percent)
-        current.maxSpeedChangePercent = max(current.maxSpeedChangePercent, abs(speedChange) * percent)
         catchUp = current
-        let isDone = !slewController.isMoving && abs(slew) < Self.slewTolerance
-        let isDue = catchUpPoints.last.map { ms - $0.ms >= 50 } ?? true
-        if always || isDone || isDue, catchUpPoints.count < 400 {
-            catchUpPoints.append(CatchUpPoint(
-                ms: ms, differenceMs: difference, targetMs: slewController.error * 1000 / Double(SAS.sampleRate),
-                speedPercent: slewController.speed * percent
-            ))
+        if catchUpPoints.count < 400 {
+            catchUpPoints.append(CatchUpPoint(ms: ms, differenceMs: difference))
         }
-        if isDone {
+        if abs(slew) < Self.slewTolerance {
             finishCatchUp(cutShort: false)
         }
     }
@@ -296,32 +287,26 @@ public final class SASPlayout {
     private func endSlew() {
         finishCatchUp(cutShort: true)
         slew = 0
-        slewController = SlewController()
         slewWaitingSince = nil
-        lastSlewSplice = nil
+        nextSlewSplice = 0
     }
 
-    /// Keeps playout with the controller the way podcast players change speed: by leaving
-    /// out or repeating a stretch between two places where the waveform matches,
-    /// which leaves the pitch alone.
+    /// Moves playout towards the TV's position by leaving out or repeating a stretch
+    /// between two places where the waveform matches, which leaves the pitch alone.
+    /// Each splice looks afresh at what is outstanding, so moves can overlap.
     private func followSlew() {
-        guard slew != 0 || slewController.isMoving, spliceRemaining == 0, let play = playTimestamp else { return }
-        let debt = slew - Int64(slewController.error.rounded())
-        guard abs(debt) >= Self.slewTolerance else {
-            slewWaitingSince = nil
-            return
-        }
+        guard abs(slew) >= Self.slewTolerance, spliceRemaining == 0, writeCursor >= nextSlewSplice,
+              let play = playTimestamp else { return }
         let since = slewWaitingSince ?? writeCursor
         slewWaitingSince = since
-        if let lastSlewSplice, writeCursor - lastSlewSplice < Self.spliceLength + Self.slewSpacing { return }
-        let longest = min(abs(debt) + Self.slewTolerance, Self.slewLongestStep)
-        guard let (step, match, level) = bestStep(from: play, towards: debt > 0 ? -1 : 1, longest: longest) else { return }
+        let longest = min(abs(slew) + Self.slewTolerance, Self.slewLongestStep)
+        guard let (step, match, level) = bestStep(from: play, towards: slew > 0 ? -1 : 1, longest: longest) else { return }
         let waited = Float(writeCursor - since)
         let needed = level > Self.slewLoudLevel
             ? Self.slewBestMatch - Self.slewLoudRelaxation * waited / Float(SAS.sampleRate)
             : Self.slewBestMatch * (1 - waited / Float(Self.slewLongestWait))
         guard match >= needed else { return }
-        lastSlewSplice = writeCursor
+        nextSlewSplice = writeCursor + max(Self.slewShortestGap, abs(step) * Self.slewGapRatio)
         slew += step
         spliceMatch = min(1, max(0, match))
         slewWaitingSince = nil
@@ -329,9 +314,11 @@ public final class SASPlayout {
         stats.worstStretchMatch = min(stats.worstStretchMatch, match)
         if var current = catchUp {
             current.splices += 1
+            current.longestSpliceMs = max(current.longestSpliceMs, Double(abs(step)) * 1000 / Double(SAS.sampleRate))
             current.worstMatch = min(current.worstMatch, match)
             catchUp = current
         }
+        recordCatchUp()
     }
 
     /// The signed step whose audio is most like what would have played, and how alike they are.
@@ -356,7 +343,10 @@ public final class SASPlayout {
         }
 
         func best(_ steps: [Int64], every stride: Int) -> (step: Int64, match: Float) {
-            steps.map { ($0, similarity($0, every: stride)) }.max { $0.1 < $1.1 }!
+            func score(_ found: (step: Int64, match: Float)) -> Float {
+                found.match + Self.slewLengthBonus * Float(found.step) / Float(Self.slewLongestStep)
+            }
+            return steps.map { ($0, similarity($0, every: stride)) }.max { score($0) < score($1) }!
         }
 
         let rough = best(Array(stride(from: shortest, through: longest, by: 4)), every: 4).step
@@ -460,11 +450,6 @@ public final class SASPlayout {
             stats.concealedSamples += inSilence ? 0 : Int(count)
         }
         writeCursor += count
-        let speed = slewController.speed
-        slewController.advance(samples: count)
-        if count > 0 {
-            recordCatchUp(speedChange: (slewController.speed - speed) * Double(SAS.sampleRate) / Double(count))
-        }
         driftSamples += Double(count) * (1e7 / (1e7 + Double(rate)) - 1)
         return count
     }
@@ -627,46 +612,5 @@ public final class SASPlayout {
         inSilence = false
         decoderActive = false
         decoder.reset()
-    }
-}
-
-/// Decides how fast to play while catching up with moves of the TV's position.
-///
-/// A feedback loop on the error, the speed and the acceleration, tuned to settle
-/// without overshooting. Speed and acceleration both start from zero, so a move
-/// ramps in and out, and moves that arrive meanwhile only add to the error. There
-/// is no integral term: the error is known exactly, and one would overshoot.
-struct SlewController {
-    /// Samples still to make up.
-    private(set) var error = 0.0
-    /// Samples per second, positive towards a larger error.
-    private(set) var speed = 0.0
-    private var acceleration = 0.0
-
-    /// A 125 ms move is within 5 ms after about 3 seconds.
-    private static let stiffness = 2.3
-    /// Playback runs at most this much faster or slower.
-    static let fastest = 0.1 * Double(SAS.sampleRate)
-
-    var isMoving: Bool { error != 0 || speed != 0 }
-
-    mutating func add(_ distance: Double) {
-        error += distance
-    }
-
-    mutating func advance(samples: Int64) {
-        guard isMoving else { return }
-        let dt = Double(samples) / Double(SAS.sampleRate)
-        let k = Self.stiffness
-        acceleration -= (3 * k * acceleration + 3 * k * k * speed + k * k * k * error) * dt
-        let wanted = speed + acceleration * dt
-        speed = min(Self.fastest, max(-Self.fastest, wanted))
-        if speed != wanted {
-            acceleration = 0
-        }
-        error += speed * dt
-        if abs(error) < 1, abs(speed) < 48 {
-            self = SlewController()
-        }
     }
 }

@@ -447,40 +447,6 @@ struct MobileSASPlayoutTests {
         #expect(playout.stats.concealedSamples == concealedAtStart)
     }
 
-    /// Moves are (seconds, samples). The longest pile up on one another.
-    @Test(arguments: [
-        [(0.0, 6000.0)], [(0, -12000)], [(0, -3245), (0.24, -720), (0.86, -1940)],
-        [(0, 6000), (1, -6000)], [(0, 3000), (0.5, 3000), (1, 3000), (1.5, 3000), (2, 3000)],
-    ])
-    func catchingUpRampsAndNeverOvershoots(moves: [(at: Double, distance: Double)]) {
-        var controller = SlewController()
-        var pending = moves
-        var speeds: [Double] = []
-        var errors: [Double] = []
-        for step in 0 ..< 800 {
-            while let next = pending.first, Double(step) / 100 >= next.at {
-                controller.add(next.distance)
-                pending.removeFirst()
-            }
-            controller.advance(samples: 480)
-            speeds.append(controller.speed)
-            errors.append(controller.error)
-        }
-        #expect(speeds.map(abs).max()! <= SlewController.fastest)
-        let jumps = zip(speeds, speeds.dropFirst()).map { abs($1 - $0) / 48000 }
-        #expect(jumps.max()! < 0.004, "speed changes by under 0.4 % per 10 ms")
-        #expect(abs(speeds[0]) < 0.001 * 48000, "and starts from normal speed")
-        #expect(errors.suffix(100).allSatisfy { abs($0) < 24 })
-        if moves.allSatisfy({ $0.distance > 0 }) {
-            #expect(errors.min()! > -240)
-        } else if moves.allSatisfy({ $0.distance < 0 }) {
-            #expect(errors.max()! < 240)
-        }
-        if moves.count == 1, abs(moves[0].distance) == 6000 {
-            #expect(abs(errors[50]) > 5000 && abs(errors[300]) < 300)
-        }
-    }
-
     @Test func pausesInTheProgrammeAreNotConcealment() {
         let playout = SASPlayout(decoder: FakeDecoder())
         let sink = RecordingSink()
