@@ -43,7 +43,10 @@ public final class SASReceiver {
 
     /// Handles one datagram and returns the datagrams to send back.
     /// `renderPosition` is the output's sample index now, or nil when it is not running.
-    public func receive(_ bytes: [UInt8], rxUs: Int64, nowUs: Int64, renderPosition: Int64?, sink: SASOutputSink) -> [[UInt8]] {
+    /// `reportedPosition` is the smoothed index to tell the TV, `renderPosition` by default.
+    public func receive(
+        _ bytes: [UInt8], rxUs: Int64, nowUs: Int64, renderPosition: Int64?, reportedPosition: Int64? = nil, sink: SASOutputSink
+    ) -> [[UInt8]] {
         stats.datagrams += 1
         let packet: SASDataPacket
         do {
@@ -70,7 +73,7 @@ public final class SASReceiver {
         if let renderPosition {
             playout.fill(renderPosition: renderPosition, into: sink)
         }
-        return statusIfDue(rxUs: rxUs, nowUs: nowUs, renderPosition: renderPosition)
+        return statusIfDue(rxUs: rxUs, nowUs: nowUs, renderPosition: reportedPosition ?? renderPosition)
     }
 
     /// Periodic work while idle: playout refill and the 200 ms keepalive.
@@ -153,7 +156,7 @@ public final class SASReceiver {
             let s = playout.stats
             status.audioStatus = SASStatusPacket.AudioStatus(
                 streamId: stream,
-                a: UInt32(clamping: s.concealedSamples),
+                a: UInt32(clamping: s.fillerSamples),
                 b: UInt16(truncatingIfNeeded: s.playoutStarts),
                 c: UInt16(truncatingIfNeeded: s.framesConcealed + s.silentFrames),
                 d: 0

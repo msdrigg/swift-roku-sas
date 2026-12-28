@@ -170,6 +170,11 @@ public final class MobileSASSession: @unchecked Sendable {
         }
     }
 
+    /// How playout caught up with the TV's position since the last call.
+    public func takeCatchUps() -> (points: [SASPlayout.CatchUpPoint], finished: [SASPlayout.CatchUp]) {
+        queue.sync { receiver.playout.takeCatchUps() }
+    }
+
     private func accept(_ connection: NWConnection) {
         guard !stopped else {
             connection.cancel()
@@ -204,10 +209,11 @@ public final class MobileSASSession: @unchecked Sendable {
         if linkFirst == nil, bytes.count >= 5 {
             linkFirst = UInt32(bytes[1]) | UInt32(bytes[2]) << 8 | UInt32(bytes[3]) << 16 | UInt32(bytes[4]) << 24
         }
-        let us = Self.microseconds(ticks)
+        let now = mach_absolute_time()
         let replies = receiver.receive(
-            bytes, rxUs: us, nowUs: Self.microseconds(mach_absolute_time()),
-            renderPosition: output.ring.renderPosition(atTicks: mach_absolute_time()), sink: output.ring
+            bytes, rxUs: Self.microseconds(ticks), nowUs: Self.microseconds(now),
+            renderPosition: output.ring.renderPosition(atTicks: now),
+            reportedPosition: output.ring.reportedPosition(atTicks: now), sink: output.ring
         )
         send(replies)
     }

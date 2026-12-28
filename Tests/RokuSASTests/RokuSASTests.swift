@@ -95,6 +95,22 @@ private final class FakeDecoder: SASFrameDecoder {
     func reset() {}
 }
 
+/// Decodes payload `[low, high]` to that frame of a continuous 200 Hz tone.
+private final class ToneDecoder: SASFrameDecoder {
+    var decoded: [Int] = []
+    func decode(_ payload: [UInt8]) -> [Float]? {
+        let frame = Int(payload[0]) + Int(payload[1]) << 8
+        decoded.append(frame)
+        return (0 ..< SAS.frameSamples).flatMap { i -> [Float] in
+            let v = sin(2 * .pi * 200 * Float((frame * SAS.frameSamples + i) % 240) / Float(SAS.sampleRate))
+            return [v, v]
+        }
+    }
+
+    func conceal() -> [Float] { [Float](repeating: 0, count: SAS.frameSamples * SAS.channels) }
+    func reset() {}
+}
+
 struct MobileSASWireTests {
     @Test func parsesEveryCapturedDatagram() throws {
         for name in ["sas-session-2026", "sas-programme-2024"] {
@@ -381,9 +397,105 @@ struct MobileSASPlayoutTests {
         }
         #expect(sink.left[1000 + 2 * 480] == -1)
         #expect(sink.left[1000 + 3 * 480] == 4)
+        #expect(playout.stats.concealedSamples == 480)
         let accepted = playout.receive(audioNo: 3, header: header(960), sync: sync, payload: [3])
         #expect(!accepted)
         #expect(playout.stats.latePackets == 1)
+    }
+
+    /// The TV moves its offset by 15 to 150 ms now and then, on a healthy network too,
+    /// often as several moves within a second. Odd multiples of 120 samples land the
+    /// tone in antiphase, the worst case for a click.
+    @Test(arguments: [
+        [Int64(-11000)], [-7440], [-3720], [-1320], [1320], [3720], [7440], [-3245, -720, -1940], [3500, 4080],
+        [3720, -3720], [-5880, 7440, -3000, 4200], [2280, 2280, 2280, 2280, 2280],
+    ])
+    func offsetMovesAreStretchedOutUnheard(moves: [Int64]) {
+        let decoder = ToneDecoder()
+        let playout = SASPlayout(decoder: decoder)
+        let sink = RecordingSink()
+        var next = 0
+        var shifts: [Int64: Int64] = [:]
+        var concealedAtStart = 0
+        for r in stride(from: Int64(0), to: 288_000, by: 240) {
+            let made = r < 24000 ? 0 : min(moves.count, Int((r - 24000) / 19200) + 1)
+            let offset = sync.offset + moves.prefix(made).reduce(0, +)
+            // Packets arrive 600 ms before they play.
+            while Int64(next) * 480 < r + 28800 {
+                let entry = SASSyncEntry(offset: offset, rate: 0, receiverId: 0xFF)
+                playout.receive(
+                    audioNo: UInt32(next + 1), header: header(Int64(next) * 480), sync: entry,
+                    payload: [UInt8(next & 0xFF), UInt8(next >> 8)]
+                )
+                next += 1
+            }
+            playout.fill(renderPosition: r, into: sink)
+            if r == 11760 { concealedAtStart = playout.stats.concealedSamples }
+            shifts[r] = playout.playTimestamp! - playout.writeCursor - sync.offset
+        }
+        let steps = (Int64(12000) ..< 283_000).map { abs((sink.left[$0 + 1] ?? 0) - (sink.left[$0] ?? 0)) }
+        #expect(steps.max()! < 0.03, "a 200 Hz tone moves at most 0.026 a sample")
+        // One cycle at a time, the tone keeps its level all the way through.
+        let levels = stride(from: Int64(12000), to: 283_000, by: 240).map { start in
+            ((start ..< start + 240).reduce(Float(0)) { $0 + (sink.left[$1] ?? 0) * (sink.left[$1] ?? 0) } / 240).squareRoot()
+        }
+        #expect(levels.min()! > 0.69 && levels.max()! < 0.72, "0.707 is the level of the untouched tone")
+        #expect(decoder.decoded == decoder.decoded.sorted(), "no packet is decoded after a later one")
+        #expect(Set(decoder.decoded).count == decoder.decoded.count)
+        let total = moves.reduce(0, +)
+        #expect(abs(shifts[287_760]! - total) <= 240, "within 5 ms of where the TV asked for")
+        #expect(playout.stats.concealedSamples == concealedAtStart)
+    }
+
+    /// Moves are (seconds, samples). The longest pile up on one another.
+    @Test(arguments: [
+        [(0.0, 6000.0)], [(0, -12000)], [(0, -3245), (0.24, -720), (0.86, -1940)],
+        [(0, 6000), (1, -6000)], [(0, 3000), (0.5, 3000), (1, 3000), (1.5, 3000), (2, 3000)],
+    ])
+    func catchingUpRampsAndNeverOvershoots(moves: [(at: Double, distance: Double)]) {
+        var controller = SlewController()
+        var pending = moves
+        var speeds: [Double] = []
+        var errors: [Double] = []
+        for step in 0 ..< 800 {
+            while let next = pending.first, Double(step) / 100 >= next.at {
+                controller.add(next.distance)
+                pending.removeFirst()
+            }
+            controller.advance(samples: 480)
+            speeds.append(controller.speed)
+            errors.append(controller.error)
+        }
+        #expect(speeds.map(abs).max()! <= SlewController.fastest)
+        let jumps = zip(speeds, speeds.dropFirst()).map { abs($1 - $0) / 48000 }
+        #expect(jumps.max()! < 0.004, "speed changes by under 0.4 % per 10 ms")
+        #expect(abs(speeds[0]) < 0.001 * 48000, "and starts from normal speed")
+        #expect(errors.suffix(100).allSatisfy { abs($0) < 24 })
+        if moves.allSatisfy({ $0.distance > 0 }) {
+            #expect(errors.min()! > -240)
+        } else if moves.allSatisfy({ $0.distance < 0 }) {
+            #expect(errors.max()! < 240)
+        }
+        if moves.count == 1, abs(moves[0].distance) == 6000 {
+            #expect(abs(errors[50]) > 5000 && abs(errors[300]) < 300)
+        }
+    }
+
+    @Test func pausesInTheProgrammeAreNotConcealment() {
+        let playout = SASPlayout(decoder: FakeDecoder())
+        let sink = RecordingSink()
+        for n in 0 ..< 4 {
+            playout.receive(audioNo: UInt32(n + 1), header: header(Int64(n) * 480), sync: sync, payload: [1])
+        }
+        // A pause carries one marker about every 50 ms.
+        for n in [4, 9, 14] {
+            playout.receive(audioNo: UInt32(n + 1), header: header(Int64(n) * 480, flags: 0x0D), sync: sync, payload: nil)
+        }
+        for r in stride(from: Int64(1000), through: 7000, by: 100) {
+            playout.fill(renderPosition: r, into: sink)
+        }
+        #expect(playout.stats.concealedSamples == 0)
+        #expect(playout.stats.fillerSamples > 0)
     }
 
     @Test func resetsOnNewStreamAndDropsThePreviousOne() {
@@ -494,6 +606,90 @@ struct MobileSASPlayoutTests {
         #expect(unfilled == 0)
         #expect(ring.stats.callbackFrames == after)
         #expect(playout.stats.playoutRestarts == 0)
+    }
+
+    @Test func delayChangedMidStreamKeepsItsFullLead() {
+        let playout = SASPlayout(decoder: FakeDecoder())
+        playout.minimumHeadroom = 2880
+        for n in 0 ..< 53 {
+            playout.receive(audioNo: UInt32(n + 1), header: header(Int64(n) * 480), sync: SASSyncEntry(offset: 0, rate: 0, receiverId: 0xFF), payload: [1])
+        }
+        playout.fill(renderPosition: 0, into: RecordingSink())
+        #expect(playout.writeCursor == SASPlayout.readAhead)
+        playout.algorithmicDelay = 9888
+        #expect(playout.appliedDelay == 9888)
+    }
+
+    /// Bluetooth output can stop pulling audio for a moment and then catch up in a
+    /// burst. The TV moves its sync offset whenever the reported position is over
+    /// 48 ms off, so the report has to ride over the stall.
+    @Test(arguments: [100, 200, 300])
+    func bluetoothStallsThatCatchUpAreInaudible(stallMs: Int) {
+        let result = simulateStalls(stallMs: stallMs, catchesUp: true)
+        #expect(result.wrongSamples == 0)
+        #expect(result.offsetMoves == 0)
+    }
+
+    /// Output that never makes up the lost time leaves the TV one real correction to make.
+    @Test func lostOutputTimeResynchronisesOnce() {
+        let result = simulateStalls(stallMs: 200, catchesUp: false)
+        #expect(result.offsetMoves == 1)
+        #expect(result.wrongSamples == 0)
+    }
+
+    /// Plays 6 s through a model of the TV's sync loop, stalling the output at 3 s.
+    private func simulateStalls(stallMs: Int, catchesUp: Bool) -> (wrongSamples: Int, offsetMoves: Int) {
+        let playout = SASPlayout(decoder: FakeDecoder())
+        playout.minimumHeadroom = 2880
+        playout.algorithmicDelay = 9888
+        let ring = SASOutputRing()
+        var timebase = mach_timebase_info()
+        mach_timebase_info(&timebase)
+        let ticksPerSample = 1e9 / Double(SAS.sampleRate) * Double(timebase.denom) / Double(timebase.numer)
+        func ticks(_ sample: Int) -> UInt64 { 1_000_000 + UInt64(Double(sample) * ticksPerSample) }
+
+        let lead = 25440
+        let stallStart = 3 * SAS.sampleRate
+        let stallEnd = stallStart + stallMs * 48
+        var left = [Float](repeating: 0, count: SAS.frameSamples)
+        var right = left
+        var offset: Int64 = 0
+        var offsetMoves = 0
+        var wrong = 0
+        var packet = 0
+        var nextCallback = 0
+        var nextStatus = 0
+        for now in stride(from: 0, to: 6 * SAS.sampleRate, by: 240) {
+            while packet * SAS.frameSamples < now + lead {
+                playout.receive(
+                    audioNo: UInt32(packet + 1), header: header(Int64(packet * SAS.frameSamples)),
+                    sync: SASSyncEntry(offset: offset, rate: 0, receiverId: 0xFF), payload: [1]
+                )
+                packet += 1
+            }
+            if !(stallStart ..< stallEnd).contains(now) {
+                if !catchesUp, now == stallEnd { nextCallback = now }
+                while now >= nextCallback {
+                    ring.render(left: &left, right: &right, frames: SAS.frameSamples, ticks: ticks(now))
+                    nextCallback += SAS.frameSamples
+                    if now > SAS.sampleRate / 2 {
+                        wrong += left.count { abs($0 - 1) > 0.001 }
+                    }
+                }
+            }
+            if let position = ring.renderPosition(atTicks: ticks(now)) {
+                playout.fill(renderPosition: position, into: ring)
+            }
+            if now >= nextStatus, let position = ring.reportedPosition(atTicks: ticks(now)) {
+                nextStatus = now + 2160
+                let error = Int64(now) - (position + offset)
+                if abs(error) > 2304 {
+                    offset += error
+                    offsetMoves += now > SAS.sampleRate / 2 ? 1 : 0
+                }
+            }
+        }
+        return (wrong, offsetMoves)
     }
 
     @Test func negativeRateConsumesInputFaster() {

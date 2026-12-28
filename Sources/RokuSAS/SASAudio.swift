@@ -124,6 +124,72 @@ public final class SASOpusDecoder: SASFrameDecoder {
     }
 }
 
+/// Smooths the render position over uneven output callbacks. Bluetooth output
+/// can pause and then catch up in a burst, and the TV moves its sync offset,
+/// which skips audio, once the reported position is about 48 ms off. A shift
+/// that lasts longer than `hold` is real and is passed on in one step.
+struct SASRenderClock {
+    static let hold: Double = 0.5
+    /// Errors up to this many samples are averaged away.
+    static let tolerance: Double = 960
+    private static let slowestGain: Double = 0.02
+
+    private var anchorTicks: UInt64?
+    private var anchorPosition: Double = 0
+    private var lastTicks: UInt64 = 0
+    private var divergedAt: UInt64?
+    private var observations: Double = 0
+    private let ticksPerSample: Double
+
+    init(ticksPerSecond: Double) {
+        ticksPerSample = ticksPerSecond / Double(SAS.sampleRate)
+    }
+
+    private func samples(from start: UInt64, to end: UInt64) -> Double {
+        end > start ? Double(end - start) / ticksPerSample : 0
+    }
+
+    mutating func observe(_ position: Int64, atTicks ticks: UInt64) {
+        guard let anchorTicks else {
+            restart(at: position, ticks: ticks)
+            return
+        }
+        lastTicks = ticks
+        let predicted = anchorPosition + samples(from: anchorTicks, to: ticks)
+        let error = Double(position) - predicted
+        guard abs(error) > Self.tolerance else {
+            observations += 1
+            self.anchorTicks = ticks
+            anchorPosition = predicted + error * max(Self.slowestGain, 1 / observations)
+            divergedAt = nil
+            return
+        }
+        if let divergedAt {
+            if samples(from: divergedAt, to: ticks) >= Self.hold * Double(SAS.sampleRate) {
+                restart(at: position, ticks: ticks)
+            }
+        } else {
+            divergedAt = ticks
+        }
+    }
+
+    /// Runs on for at most `hold` after the last callback.
+    func position(atTicks ticks: UInt64) -> Int64? {
+        guard let anchorTicks else { return nil }
+        let sinceAnchor = samples(from: anchorTicks, to: ticks)
+        let limit = samples(from: anchorTicks, to: lastTicks) + Self.hold * Double(SAS.sampleRate)
+        return Int64((anchorPosition + min(sinceAnchor, limit)).rounded())
+    }
+
+    private mutating func restart(at position: Int64, ticks: UInt64) {
+        anchorTicks = ticks
+        anchorPosition = Double(position)
+        lastTicks = ticks
+        divergedAt = nil
+        observations = 1
+    }
+}
+
 /// A 20480-frame ring indexed by absolute 48 kHz output sample position
 /// (LibSAS `EventDrivenAudioOutput`). The render side zero-fills anything
 /// that has not been written.
@@ -153,10 +219,11 @@ public final class SASOutputRing: SASOutputSink, @unchecked Sendable {
         var writtenEnd: Int64 = 0
         var renderPosition: Int64 = 0
         var lastRenderTicks: UInt64?
+        var clock = SASRenderClock(ticksPerSecond: SASOutputRing.ticksPerSecond)
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
-    private let ticksPerSecond: Double = {
+    private static let ticksPerSecond: Double = {
         var info = mach_timebase_info()
         mach_timebase_info(&info)
         return 1e9 * Double(info.denom) / Double(info.numer)
@@ -195,6 +262,7 @@ public final class SASOutputRing: SASOutputSink, @unchecked Sendable {
             }
             s.renderPosition = start + Int64(frames)
             s.lastRenderTicks = ticks
+            s.clock.observe(s.renderPosition, atTicks: ticks)
             s.stats.callbackFrames = frames
             s.stats.renderedFrames += Int64(frames)
             s.stats.unfilledFrames += unfilled
@@ -213,9 +281,15 @@ public final class SASOutputRing: SASOutputSink, @unchecked Sendable {
     public func renderPosition(atTicks ticks: UInt64) -> Int64? {
         let (position, last, frames) = state.withLock { ($0.renderPosition, $0.lastRenderTicks, Int64($0.stats.callbackFrames)) }
         guard let last else { return nil }
-        let elapsed = ticks > last ? Double(ticks - last) / ticksPerSecond : 0
+        let elapsed = ticks > last ? Double(ticks - last) / Self.ticksPerSecond : 0
         let limit = max(1920, frames + Int64(SAS.frameSamples))
         return position + min(limit, Int64(elapsed * Double(SAS.sampleRate)))
+    }
+
+    /// The render position with callback jitter smoothed out, for reporting to
+    /// the TV. Use `renderPosition(atTicks:)` to decide what still has to be written.
+    public func reportedPosition(atTicks ticks: UInt64) -> Int64? {
+        state.withLock { $0.clock.position(atTicks: ticks) }
     }
 
     public func reset() {
